@@ -185,7 +185,17 @@ const pill=(t,k)=>t?`<span class="pill ${k!=null?k:(EST[t]||"")}">${esc(t)}</spa
 const plan=t=>t==="hard"?"Completo":t==="soft"?"Esencial":t;
 const EVN={calificacion_resultado:"Vio su resultado",page_view:"Vista",generate_lead:"Lead",sign_up:"Registro",login:"Entró",google_clic:"Clic en Google",begin_checkout:"Inicio de pago",purchase:"Compra",afiliado_alta:"Alta afiliado",afiliado_registro:"Registro afiliado"};
 
+// Each section change gets a number. An answer for a section that is no longer open is dropped, so a slow one never
+// paints over the section you are looking at now.
+let turno=0;
+const VIEJO=Object.assign(new Error("viejo"),{viejo:true});
 async function api(accion,extra){
+  const mio=turno;
+  const j=await pedir(accion,extra).catch(e=>{ if(mio!==turno) throw VIEJO; throw e; });
+  if(mio!==turno) throw VIEJO;
+  return j;
+}
+async function pedir(accion,extra){
   const {data:{session}}=await sb.auth.getSession();
   if(!session) throw Object.assign(new Error("sesion"),{code:401});
   const r=await fetch(URL_SB+"/functions/v1/admin",{method:"POST",headers:{"Content-Type":"application/json",apikey:KEY,Authorization:"Bearer "+session.access_token},body:JSON.stringify({accion,...(extra||{})})});
@@ -214,7 +224,7 @@ $("#rango").onchange=()=>ir(vista);
 $("#tabs").onclick=e=>{const b=e.target.closest("button[data-v]");if(b)ir(b.dataset.v);};
 window.addEventListener("hashchange",()=>{const h=location.hash.slice(1);if(h&&h!==vista)ir(h,true);});
 async function ir(v,desdeHash){
-  const [base,arg]=v.split("/");
+  const [base,arg]=v.split("/"); turno++;
   vista=v; if(!desdeHash&&location.hash.slice(1)!==v) location.hash=v;
   document.querySelectorAll("#tabs button").forEach(b=>b.classList.toggle("on",b.dataset.v===base||((base==="usuario"||base==="lead")&&b.dataset.v==="usuarios")));
   const act=$("#tabs button.on"); if(act){const n=$("#tabs");n.scrollTo({left:Math.max(0,act.offsetLeft-n.offsetLeft-14),behavior:"smooth"});}
@@ -237,7 +247,7 @@ async function ir(v,desdeHash){
     else if(base==="secuencias") await vSecuencias(arg);
     else if(base==="correos") await vCorreos(arg?decodeURIComponent(arg):"");
     else await vResumen();
-  }catch(e){ if(e.code===401||e.code===403){mostrarLogin(e.code===403?"Esta cuenta no tiene acceso.":"Tu sesión terminó. Entra de nuevo.");return;} main.innerHTML=`<div class="card empty">No se pudo cargar: ${esc(e.message)}</div>`; }
+  }catch(e){ if(e.viejo) return; if(e.code===401||e.code===403){mostrarLogin(e.code===403?"Esta cuenta no tiene acceso.":"Tu sesión terminó. Entra de nuevo.");return;} main.innerHTML=`<div class="card empty">No se pudo cargar: ${esc(e.message)}</div>`; }
 }
 
 // ---------- charts (plain SVG) ----------
@@ -306,7 +316,12 @@ const tablaActividad=ev=>tabla([{t:"Cuándo",f:e=>fecha(e.ts)},{t:"Evento",f:e=>
 
 // ---------- views ----------
 let cache={};
-async function datosResumen(){const d=dias();if(!cache.res||cache.res.dias!==d||Date.now()-cache.res.t>60e3){const r=await api("resumen",{dias:d});cache.res={...r,t:Date.now()};}return cache.res;}
+// Resumen and Analítica share the same numbers: one request for both, even while it is still on its way
+async function datosResumen(){
+  const d=dias(), mio=turno;
+  if(!cache.res||cache.d!==d||Date.now()-cache.t>60e3){ cache.d=d; cache.t=Date.now(); const p=pedir("resumen",{dias:d}); cache.res=p; p.catch(()=>{ if(cache.res===p) cache.res=null; }); }
+  const r=await cache.res; if(mio!==turno) throw VIEJO; return r;
+}
 const etiquetaRango=()=>$("#rango").selectedOptions[0].textContent.toLowerCase();
 
 // ---------- anuncios: every ad platform side by side, and what each one really brought to the site ----------
@@ -379,13 +394,15 @@ async function vCostos(){
     ${barra("Supabase · archivos (fotos y correos)",(u.storage_bytes||0)/MB,1024,"MB")}
     ${barra("Supabase · base de datos",(u.db_bytes||0)/MB,500,"MB")}
     ${barra("Supabase · usuarios activos del mes",u.usuarios_mes||0,50000,"")}
+    ${r.sender_limite_dia?barra("Sender · correos en 24 horas",r.correos_24h||0,r.sender_limite_dia,""):""}
+    ${r.correos_fallidos_24h?`<p style="margin:6px 0 10px;color:var(--bad);font-size:13px">Sender rechazó ${num(r.correos_fallidos_24h)} correos en las últimas 24 horas. Casi siempre es porque se llegó al límite diario.</p>`:""}
     ${barra("Sender · correos este mes",u.correos_mes||0,15000,"")}
     <p class="mut" style="font-size:12.5px;margin:10px 0 0">Arriba de 70% se pone en amarillo y arriba de 90% en rojo. El tráfico de salida de Supabase (5 GB al mes) solo se ve en <a href="https://supabase.com/dashboard/org/kiqzforugctkgizptdxq/usage" target="_blank" rel="noopener">su página de uso</a>. Los contactos de Sender son las personas distintas a las que les hemos mandado correo.</p></div>
   <div class="card sec"><h3>Qué pagas y cuándo</h3>${tabla([{t:"Servicio",f:x=>`<b>${x[0]}</b>`},{t:"Cómo cobra",f:x=>x[1]},{t:"Cómo vas",f:x=>x[2]},{t:"Cuándo pagar",f:x=>x[3]}],[
     ["Anthropic","Saldo prepagado. Si se acaba, se cae la calificación.",usd(typeof r.anthropic_real==="number"?r.anthropic_real:A.mes)+" este mes","Recarga automática activa: US$10 cada vez que baja de US$5."],
     ["Google Gemini","Saldo prepagado en AI Studio. Solo reportes pagados y simulador, unos US$0.13 por imagen.",(r.google_real?"MX$"+Number(r.google_real.costo||0).toFixed(2)+" este mes, cobro real":usd(G.mes)+" este mes, estimado"),"Recarga automática activa: MX$100 cada vez que baja de MX$50. Alertas por correo al 50, 90 y 100% de MX$1,000."],
     ["Supabase","Gratis. El plan Pro cuesta US$25 al mes.",`Archivos al ${Math.round(archivosP)}%`,"Cuando alguna barra de Supabase pase 70%."],
-    ["Sender","Gratis hasta 2,500 contactos y 15,000 correos al mes.",`${Math.round(Math.max(contactosP,correosP))}% del límite`,"Cuando alguna barra de Sender pase 70%."],
+    ["Sender","Gratis hasta 2,500 contactos y 15,000 correos al mes, y unos 100 correos cada 24 horas.",`${Math.round(Math.max(contactosP,correosP))}% del límite`,"Cuando alguna barra de Sender pase 70%."],
     ["Stripe","Comisión por cada venta, se descuenta sola.","–","Nunca por adelantado."],
     ["GitHub Pages","Gratis, porque los repositorios son públicos.","Abajo","No a este tamaño."]])}</div>`;
   // Stripe, Sender and Meta Ads, read live from each service
@@ -415,6 +432,7 @@ async function vCostos(){
     box.innerHTML=`<div class="card funnel sec"><h3>GitHub (donde vive el sitio)</h3>${barra("Tamaño del repositorio del sitio",repo.size/1024,1024,"MB")}${barra("Publicaciones en la última hora",pub,10,"")}<p class="mut" style="font-size:12.5px;margin:10px 0 0">GitHub Pages es gratis. Sus límites son 1 GB de sitio, unos 100 GB de tráfico al mes y unas 10 publicaciones por hora. GitHub no da a nadie el dato del tráfico, ni por API; si se pasara, te escribe por correo. Las Actions no cuestan porque los repositorios son públicos.</p></div>`;
   })().catch(()=>{});
 }
+const embudoHTML=e=>e.map((s,i)=>`<div class="st"><span>${esc(s.paso)}</span><span class="tr"><span class="fl" style="display:block;width:${e[0].n?Math.max(1.5,s.n/e[0].n*100):0}%"></span></span><span class="pc">${num(s.n)}${i?` <span class="mut">${pct(s.n,e[0].n)}</span>`:""}</span></div>`).join("");
 async function vResumen(){
   const r=await datosResumen(), k=r.kpis, e=r.embudo;
   const card=(l,v,s)=>`<div class="card kpi"><div class="l">${l}</div><div class="v">${v}</div>${s?`<div class="s">${s}</div>`:""}</div>`;
@@ -424,7 +442,7 @@ async function vResumen(){
     ${card("Compras",num(k.compras_rango),`${num(k.esencial)} Esencial · ${num(k.completo)} Completo (total)`)}
     ${card("Visitantes únicos",num(k.visitantes),`${num(k.vistas)} páginas vistas · ${num(k.sesiones)} sesiones`)}
     ${card("Conversión",pct(e[e.length-1].n,e[0].n),"De visitante a compra")}
-    ${card("Leads (calificación gratis)",num(k.leads_rango),`${num(k.leads)} en total`)}
+    ${card("Leads (calificación gratis)",num(k.leads_rango),`${num(k.leads)} personas en total`)}
     ${card("Cuentas nuevas",num(k.usuarios_rango),`${num(k.usuarios)} en total`)}
     ${card("Suscripciones activas",num(k.suscripciones_activas),`MRR aprox. ${mxn(k.mrr_mxn)} · ${num(k.suscripciones_canceladas)} canceladas`)}
     ${card("Ticket promedio",k.compras?mxn(k.ingresos_mxn/k.compras):"–",`${num(k.borradores)} pedidos sin pagar`)}
@@ -436,16 +454,16 @@ async function vResumen(){
     <div class="card"><h3>Ingresos por día (MXN)</h3>${lineas(r.serie,[{k:"ingresos",n:"Ingresos",c:"#4A5866",barra:true}])}</div>
   </div>
   <div class="grid two sec">
-    <div class="card funnel"><h3>Embudo</h3>${e.map((s,i)=>`<div class="st"><span>${esc(s.paso)}</span><span class="tr"><span class="fl" style="display:block;width:${e[0].n?Math.max(1.5,s.n/e[0].n*100):0}%"></span></span><span class="pc">${num(s.n)}${i?` <span class="mut">${pct(s.n,e[0].n)}</span>`:""}</span></div>`).join("")}
-      <p class="mut" style="font-size:12px;margin:10px 0 0">Personas únicas en el periodo. El porcentaje es contra el total de visitantes.</p></div>
+    <div class="card funnel">${r.embudo_gratis?`<h3>Calificación gratis</h3>${embudoHTML(r.embudo_gratis)}<h3 style="margin-top:20px">Análisis de pago</h3>`:"<h3>Embudo</h3>"}${embudoHTML(e)}
+      <p class="mut" style="font-size:12px;margin:10px 0 0">Personas únicas en el periodo. El porcentaje es contra el total de visitantes. Las compras salen de los pedidos pagados, sin contar cuentas de prueba.</p></div>
     <div class="card"><h3>De dónde llegan</h3>${tabla([{t:"Fuente",f:x=>esc(x.fuente)},{t:"Visitantes",n:1,f:x=>num(x.visitantes)},{t:"Compras",n:1,f:x=>num(x.compras)},{t:"Conv.",n:1,f:x=>pct(x.compras,x.visitantes)}],r.fuentes)}</div>
   </div>
-  ${r.niveles?`<div class="card sec"><h3>Precios por nivel</h3><p class="mut" style="margin:-6px 0 10px;font-size:12.5px">Pedidos que empezaron el onboarding desde ${esc(fecha(r.niveles_desde))}. Cada quien ve el precio de su nivel según su edad y presupuesto. Conversión: de los que vieron el precio, cuántos pagaron.</p>${tabla([
+  ${r.niveles?`<div class="card sec"><h3>Precios por nivel</h3><p class="mut" style="margin:-6px 0 10px;font-size:12.5px">Pedidos que empezaron el onboarding desde ${esc(fecha(r.niveles_desde))}. Desde el 17 de diciembre todos ven el precio fijo; antes, cada quien veía el de su nivel. "Abrieron pago" cuenta personas. No incluye cuentas de prueba. Conversión: de los que vieron el precio, cuántos pagaron.</p>${tabla([
     {t:"Nivel",f:x=>`<b>${esc(NIVEL[x.nivel]||x.nivel)}</b><br><span class="mut">${esc(x.precios)}</span>`},
     {t:"Onboarding",n:1,f:x=>num(x.onboarding)},{t:"Vieron precio",n:1,f:x=>num(x.vieron_precio)},{t:"Abrieron pago",n:1,f:x=>num(x.iniciaron_pago)},
     {t:"Pagaron",n:1,f:x=>`${num(x.pagaron)}${x.completo?` <span class="mut">(${num(x.completo)} Completo)</span>`:""}`},
     {t:"Conv.",n:1,f:x=>pct(x.pagaron,x.vieron_precio)},{t:"Ingresos",n:1,f:x=>mxn(x.ingresos_mxn)},{t:"Ticket",n:1,f:x=>x.pagaron?mxn(x.ingresos_mxn/x.pagaron):"–"}
-  ],r.niveles)}</div>`:""}`;
+  ],r.niveles.filter(x=>x.onboarding))}</div>`:""}`;
   // Supabase usage against the Free plan limits
   main.insertAdjacentHTML("beforeend", '<div id="usoSb"></div>');
   api("uso").then(u => {
@@ -456,7 +474,7 @@ async function vResumen(){
     box.innerHTML = `<div class="card funnel sec"><h3>Uso de Supabase (plan gratis)</h3>${filas.map(([n, x, max, un]) => { const p = x / max * 100, c = color(p); return `<div class="st"><span>${esc(n)}</span><span class="tr"><span class="fl" style="display:block;width:${Math.max(1.5, Math.min(100, p))}%${c ? ";background:" + c : ""}"></span></span><span>${num(Math.round(x))}${un ? " " + un : ""} de ${num(max)}${un ? " " + un : ""} · ${p < 1 ? "menos de 1" : Math.round(p)}%</span></div>`; }).join("")}<p class="mut" style="font-size:12.5px;margin:10px 0 0">Arriba de 70% se pone en amarillo y arriba de 90% en rojo. El tráfico de salida (5 GB al mes) solo se ve en <a href="https://supabase.com/dashboard/org/kiqzforugctkgizptdxq/usage" target="_blank" rel="noopener">la página de uso de Supabase</a>. Si se pasa de algún límite, Supabase te manda un correo y te da un periodo de gracia.</p></div>`;
   }).catch(() => {});
 }
-const NIVEL={bajo:"Bajo",medio:"Medio",normal:"Normal",alto:"Alto"};
+const NIVEL={fijo:"Precio fijo",bajo:"Bajo",medio:"Medio",normal:"Normal",alto:"Alto"};
 
 async function vAnalitica(){
   const r=await datosResumen();
@@ -598,7 +616,7 @@ async function vPedidos(){
   const {pedidos}=await api("pedidos");
   main.innerHTML=`<h2>Pedidos</h2><div class="card">${buscador("qp",pedidos,fs=>tabla([
     {t:"Pedido",f:o=>`<span class="mono">${esc(o.id.slice(0,8))}</span>`},{t:"Cliente",f:o=>`${esc(o.nombre||"")}<br><span class="mut">${esc(o.email||"–")}</span>`},
-    {t:"Estado",f:o=>pill(o.status)},{t:"Calificación",n:1,f:o=>o.calificacion!=null?`<span class="mono">${o.calificacion.toFixed(1)}</span>`:"–"},{t:"Plan",f:o=>o.tier?esc(plan(o.tier)):"–"},{t:"Nivel",f:o=>o.nivel?`${esc(NIVEL[o.nivel]||o.nivel)}${o.edad?` <span class="mut">${esc(String(o.edad))} años</span>`:""}`:"–"},{t:"Monto",n:1,f:o=>o.amount_mxn?mxn(o.amount_mxn):"–"},
+    {t:"Estado",f:o=>pill(o.status)+(o.prueba?` <span class="mut">prueba</span>`:"")},{t:"Calificación",n:1,f:o=>o.calificacion!=null?`<span class="mono">${o.calificacion.toFixed(1)}</span>`:"–"},{t:"Plan",f:o=>o.tier?esc(plan(o.tier)):"–"},{t:"Nivel",f:o=>o.nivel?`${esc(NIVEL[o.nivel]||o.nivel)}${o.edad?` <span class="mut">${esc(String(o.edad))} años</span>`:""}`:"–"},{t:"Monto",n:1,f:o=>o.amount_mxn?mxn(o.amount_mxn):"–"},
     {t:"Origen",f:o=>esc(o.origen||"–")},{t:"Afiliado",f:o=>o.afiliado_id?"Sí":"–"},{t:"Creado",n:1,f:o=>fecha(o.created_at)},{t:"Pagado",n:1,f:o=>fecha(o.paid_at)}
   ],fs,{click:o=>"usuario/"+o.user_id}),o=>[o.id,o.email,o.nombre,o.status,o.tier,o.origen,o.nivel])}</div>`;
 }
@@ -635,8 +653,8 @@ async function vDiagnostico(){
   const resp=d.respuestas.filter(r=>r.filas.length).map(r=>`<div class="card"><h3>${esc(r.titulo)}</h3>${tabla([{t:"Respuesta",f:x=>esc(x.valor)},{t:"Personas",n:1,f:x=>num(x.n)},{t:"Compraron",n:1,f:x=>num(x.compras)},{t:"Conv.",n:1,f:x=>pct(x.compras,x.n)}],r.filas.slice(0,12))}</div>`).join("");
   main.innerHTML=`<h2>Diagnóstico</h2>
   <div class="card" style="margin-bottom:14px"><h3>Alertas</h3>${alertas}</div>
-  <div class="card funnel" style="margin-bottom:14px"><h3>Dónde se van en el onboarding</h3><p class="mut" style="margin:-6px 0 10px;font-size:12.5px">Visitantes únicos que llegaron a cada pregunta en este periodo. En rojo, los pasos donde se va más del 15%.</p>${embudo}</div>
-  <div class="card" style="margin-bottom:14px"><h3>Margen real por venta</h3><p class="mut" style="margin:-6px 0 10px;font-size:12.5px">Precio cobrado menos el costo de la IA de cada reporte y la comisión estimada de Stripe (3.6% + $3 + IVA). Tipo de cambio ${m.tipo_cambio} MXN por dólar. Todas las ventas, sin filtro de fecha.</p>
+  <div class="card funnel" style="margin-bottom:14px"><h3>Dónde se van en el onboarding</h3><p class="mut" style="margin:-6px 0 10px;font-size:12.5px">Visitantes únicos que llegaron a cada pregunta en este periodo. En rojo, los pasos donde se va más del 15%.${d.onboarding_desde?` Cuenta desde ${esc(fecha(d.onboarding_desde))}: el onboarding anterior al 16 de diciembre tenía otros pasos.`:""}</p>${embudo}</div>
+  <div class="card" style="margin-bottom:14px"><h3>Margen real por venta</h3><p class="mut" style="margin:-6px 0 10px;font-size:12.5px">Precio cobrado menos el costo de la IA de cada reporte y la comisión estimada de Stripe (3.6% + $3 + IVA). Tipo de cambio ${m.tipo_cambio} MXN por dólar. Todas las ventas, sin filtro de fecha y sin cuentas de prueba.</p>
     <div class="tbl"><table><thead><tr><th>Plan</th><th class="n">Ventas</th><th class="n">Ingreso</th><th class="n">IA</th><th class="n">Stripe</th><th class="n">Margen</th><th class="n">Por venta</th><th class="n">%</th></tr></thead><tbody>${filaMargen("Esencial",m.esencial)}${filaMargen("Completo",m.completo)}${filaMargen("Total",m.total)}</tbody></table></div></div>
   <div class="grid kpis" style="margin-bottom:14px">
     ${kp("De cuenta a compra",horasTxt(t.desde_cuenta_h),"mediana")}${kp("De onboarding a compra",horasTxt(t.desde_onboarding_h),"mediana")}
@@ -675,30 +693,26 @@ function tablaCorreos(cs,{conPersona=false,cuentas={}}={}){
     {t:"Clic",n:1,f:c=>c.clic_at?fecha(c.clic_at)+(c.clics>1?` <span class="mut">×${c.clics}</span>`:""):"–"}
   ],cs,conPersona?{click:c=>cuentas[c.email]?"usuario/"+cuentas[c.email]:"lead/"+encodeURIComponent(c.email)}:{});
 }
-let CORREOS=null;
 async function vCorreos(email){
-  if(!CORREOS||!email) CORREOS=await api("correos");
-  const todos=CORREOS.correos, cuentas=CORREOS.cuentas||{};
+  const R=await api("correos",email?{email}:{});
+  const todos=R.correos, cuentas=R.cuentas||{};
   const kcard=(l,v,s)=>`<div class="card kpi"><div class="l">${l}</div><div class="v">${v}</div>${s?`<div class="s">${s}</div>`:""}</div>`;
   if(email){
-    const cs=todos.filter(c=>c.email===email);
+    const cs=todos;
     main.innerHTML=`<div class="row" style="margin-bottom:20px"><a class="btn back" style="margin:0" href="#correos">← Correos</a>${cuentas[email]?`<a class="btn" href="#usuario/${esc(cuentas[email])}">Ver su cuenta</a>`:`<span class="mut">Sin cuenta: solo hizo la calificación gratis</span>`}</div>
     <h2 class="h-user"><span>${esc(email)}</span><span class="mut">${num(cs.length)} correos</span></h2>
     <div class="card">${tablaCorreos(cs)}</div>`;
     return;
   }
-  const ok=todos.filter(c=>c.ok!==false), ab=ok.filter(c=>c.abierto_at), cl=ok.filter(c=>c.clic_at), fall=todos.filter(c=>c.ok===false);
-  const grupos={};
-  for(const c of todos){const k=c.tipo==="secuencia"?`${c.secuencia}|${String(c.paso).padStart(2,"0")}`:`~${c.tipo}`;const g=(grupos[k]??={k,ej:c,env:0,ab:0,cl:0,fall:0,pers:new Set()});if(c.ok===false)g.fall++;else{g.env++;if(c.abierto_at)g.ab++;if(c.clic_at)g.cl++;}g.pers.add(c.email);}
-  const filas=Object.values(grupos).sort((a,b)=>a.k<b.k?-1:1);
-  const personas=new Set(todos.map(c=>c.email)).size;
-  main.innerHTML=`<h2>Correos</h2><p class="mut" style="margin:-6px 0 14px;max-width:780px">Cada correo que manda Resalta: el resultado de la calificación gratis, las secuencias y el aviso de "tu análisis está listo". Los de acceso y confirmación de cuenta los manda Supabase y no salen aquí. Las aperturas son aproximadas (Apple Mail abre las imágenes por su cuenta); los clics son exactos. Últimos 6 meses.</p>
-  <div class="grid kpis">${kcard("Enviados",num(ok.length),`${num(personas)} personas`)}${kcard("Abiertos",pctN(ab.length,ok.length)+"%",`${num(ab.length)} ${ab.length===1?"correo":"correos"}`)}${kcard("Con clic",pctN(cl.length,ok.length)+"%",`${num(cl.length)} ${cl.length===1?"correo":"correos"}`)}${kcard("Fallaron",num(fall.length),fall.length?"Sender no los aceptó":"Ninguno")}</div>
+  const T=R.totales;
+  const filas=[...R.grupos].sort((a,b)=>a.k<b.k?-1:1);
+  main.innerHTML=`<h2>Correos</h2><p class="mut" style="margin:-6px 0 14px;max-width:780px">Cada correo que manda Resalta: el resultado de la calificación gratis, las secuencias y el aviso de "tu análisis está listo". Los de acceso y confirmación de cuenta los manda Supabase y no salen aquí. Las aperturas son aproximadas (Apple Mail abre las imágenes por su cuenta); los clics son exactos. En la tabla por correo se cuentan personas, así que alguien que recibió dos veces el mismo cuenta una. Últimos 6 meses.</p>
+  <div class="grid kpis">${kcard("Enviados",num(T.enviados),`${num(T.personas)} personas`)}${kcard("Abiertos",pctN(T.abiertos,T.enviados)+"%",`${num(T.abiertos)} correos`)}${kcard("Con clic",pctN(T.clics,T.enviados)+"%",`${num(T.clics)} correos`)}${kcard("Fallaron",num(T.fallidos),T.fallidos?"Sender no los aceptó":"Ninguno")}</div>
   <div class="card sec"><h3>Por correo</h3>${tabla([
     {t:"Correo",f:g=>`${esc(nombreCorreo(g.ej))}${g.ej.tipo==="secuencia"?`<br><span class="mut">${esc(g.ej.asunto||"")}</span>`:""}`},
-    {t:"Enviados",n:1,f:g=>num(g.env)+(g.fall?` <span class="mut">(${g.fall} fallaron)</span>`:"")},
+    {t:"Personas",n:1,f:g=>num(g.env)+(g.envios>g.env?` <span class="mut">· ${num(g.envios)} envíos</span>`:"")+(g.fall?` <span class="mut">(${g.fall} fallaron)</span>`:"")},
     {t:"Abiertos",n:1,f:g=>pctTxt(g.ab,g.env)},{t:"Con clic",n:1,f:g=>pctTxt(g.cl,g.env)}],filas)}</div>
-  <div class="card sec"><h3>Todos los envíos</h3>${buscador("qc",todos,fs=>tablaCorreos(fs.slice(0,500),{conPersona:true,cuentas}),c=>[c.email,c.asunto,c.secuencia,TIPO_CORREO[c.tipo]])}</div>`;
+  <div class="card sec"><h3>${R.total>todos.length?`Los últimos ${num(todos.length)} de ${num(R.total)} envíos`:"Todos los envíos"}</h3>${buscador("qc",todos,fs=>tablaCorreos(fs.slice(0,500),{conPersona:true,cuentas}),c=>[c.email,c.asunto,c.secuencia,TIPO_CORREO[c.tipo]])}</div>`;
 }
 
 async function vSecuencias(arg){
